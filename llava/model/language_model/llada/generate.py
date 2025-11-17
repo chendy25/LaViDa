@@ -1,6 +1,7 @@
 import torch
 import numpy as np
 import torch.nn.functional as F
+import os
 
 from transformers import AutoTokenizer, AutoModel
 
@@ -125,6 +126,8 @@ def generate(model, prompt=None, steps=None, max_new_tokens=128, block_length=12
                 schedule_kwargs=None,
                 draft_tokens=None,
                 step_ratio=None,
+                output_attentions=False,
+                save_attention_dir=None,
              **kwargs):
     '''
     Args:
@@ -190,6 +193,13 @@ def generate(model, prompt=None, steps=None, max_new_tokens=128, block_length=12
     # NFE = 0
     if verbose:
         history = []
+    
+    # Create directory for saving attention weights if needed
+    if output_attentions and save_attention_dir is not None:
+        os.makedirs(save_attention_dir, exist_ok=True)
+    
+    global_step_counter = 0  # Track global step across all blocks
+    
     for num_block in range(num_blocks):
 
         block_mask_index = (x[:, prompt.shape[1] + num_block * block_length: prompt.shape[1] + (num_block + 1) * block_length:] == mask_id)
@@ -221,11 +231,31 @@ def generate(model, prompt=None, steps=None, max_new_tokens=128, block_length=12
                 # breakpoint()
                 if prefix_lm:
                     # breakpoint()
-                    logits = model(None,input_embeddings=inputs_embeds_curr,past_key_values=past_key_values).logits
+                    outputs = model(None,input_embeddings=inputs_embeds_curr,past_key_values=past_key_values,output_attentions=output_attentions)
+                    logits = outputs.logits
+                    # Save attention weights if requested
+                    if output_attentions and save_attention_dir is not None and hasattr(outputs, 'attentions') and outputs.attentions is not None:
+                        attn_weights_dict = {}
+                        for layer_idx, attn_weights in enumerate(outputs.attentions):
+                            if attn_weights is not None:
+                                # Convert to float32 first as numpy doesn't support bfloat16
+                                attn_weights_dict[f'layer_{layer_idx}'] = attn_weights.cpu().float().numpy()
+                        save_path = os.path.join(save_attention_dir, f'step_{global_step_counter}.npz')
+                        np.savez(save_path, **attn_weights_dict)
                 else:
                     if inputs_embeds is not None:
                         inputs_embeds_curr[:,:inputs_embeds.shape[1]] = inputs_embeds
-                    logits = model(None,input_embeddings=inputs_embeds_curr).logits
+                    outputs = model(None,input_embeddings=inputs_embeds_curr,output_attentions=output_attentions)
+                    logits = outputs.logits
+                    # Save attention weights if requested
+                    if output_attentions and save_attention_dir is not None and hasattr(outputs, 'attentions') and outputs.attentions is not None:
+                        attn_weights_dict = {}
+                        for layer_idx, attn_weights in enumerate(outputs.attentions):
+                            if attn_weights is not None:
+                                # Convert to float32 first as numpy doesn't support bfloat16
+                                attn_weights_dict[f'layer_{layer_idx}'] = attn_weights.cpu().float().numpy()
+                        save_path = os.path.join(save_attention_dir, f'step_{global_step_counter}.npz')
+                        np.savez(save_path, **attn_weights_dict)
             # logits = logits.cpu()
             logits_with_noise = add_gumbel_noise(logits, temperature=temperature)
             x0 = torch.argmax(logits_with_noise, dim=-1) # b, l
@@ -267,6 +297,9 @@ def generate(model, prompt=None, steps=None, max_new_tokens=128, block_length=12
             x[transfer_index] = x0[transfer_index]
             if verbose:
                 history.append(x.clone().cpu())
+            
+            # Increment global step counter
+            global_step_counter += 1
     # breakpoint()
     # print(f"NFE: {NFE} Num Blocks: {num_blocks}")
     if verbose:

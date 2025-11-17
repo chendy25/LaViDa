@@ -13,7 +13,7 @@ from llava.model.language_model.llada.generate import generate as llada_generate
 from llava.model.language_model.llada.log_likelyhood import get_logits as llada_get_logits
 import json
 import time
-pretrained = "lavida-ckpts/lavida-llada-hd"
+pretrained = "jacklishufan/lavida-llada-v1.0-instruct"
 model_name = "llava_llada"
 device = "cuda"
 device_map = "cuda:0"

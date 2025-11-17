@@ -641,7 +641,8 @@ class LLaDABlock(nn.Module):
         attn_mask: Optional[torch.Tensor] = None,
         dropout_p: float = 0.0,
         is_causal: bool = False,
-    ) -> torch.Tensor:
+        output_attentions: bool = False,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """
         Computes scaled dot product attention on query, key and value tensors, using an optional
         attention mask if passed, and applying dropout if a probability greater than 0.0 is specified.
@@ -650,7 +651,8 @@ class LLaDABlock(nn.Module):
             r = self.flash_attn_func(
                 q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), dropout_p=dropout_p, causal=False
             )
-            return r.transpose(1, 2)
+            # Flash attention doesn't return attention weights
+            return r.transpose(1, 2), None
         else:
             # torch's sdpa doesn't support GQA, so we're doing this
             assert k.size(1) == v.size(1)
@@ -661,15 +663,25 @@ class LLaDABlock(nn.Module):
                 k = k.repeat_interleave(num_q_heads // num_kv_heads, dim=1, output_size=num_q_heads)
                 v = v.repeat_interleave(num_q_heads // num_kv_heads, dim=1, output_size=num_q_heads)
 
-            # Modify: MDM set causal to False, and with no attn_mask.
-            return F.scaled_dot_product_attention(
-                q,
-                k,
-                v,
-                attn_mask=None,
-                dropout_p=dropout_p,
-                is_causal=False,
-            )
+            if output_attentions:
+                # Manual computation to get attention weights
+                scale = 1.0 / math.sqrt(q.size(-1))
+                attn_weights = torch.matmul(q, k.transpose(-2, -1)) * scale
+                attn_weights = F.softmax(attn_weights, dim=-1)
+                if dropout_p > 0.0 and self.training:
+                    attn_weights = F.dropout(attn_weights, p=dropout_p)
+                attn_output = torch.matmul(attn_weights, v)
+                return attn_output, attn_weights
+            else:
+                # Modify: MDM set causal to False, and with no attn_mask.
+                return F.scaled_dot_product_attention(
+                    q,
+                    k,
+                    v,
+                    attn_mask=None,
+                    dropout_p=dropout_p,
+                    is_causal=False,
+                ), None
     def _flex_attention(
         self,
         q: torch.Tensor,
@@ -706,7 +718,8 @@ class LLaDABlock(nn.Module):
         layer_past: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         use_cache: bool = False,
         block_mask: bool = None,
-    ) -> Tuple[torch.Tensor, Optional[Tuple[torch.Tensor, torch.Tensor]]]:
+        output_attentions: bool = False,
+    ) -> Tuple[torch.Tensor, Optional[Tuple[torch.Tensor, torch.Tensor]], Optional[torch.Tensor]]:
         B, T, C = q.size()  # batch size, sequence length, d_model
         dtype = k.dtype
 
@@ -748,6 +761,7 @@ class LLaDABlock(nn.Module):
 
         # Get the attention scores.
         # shape: (B, nh, T, hs)
+        attn_weights = None
         if block_mask is not None:
             att = self._flex_attention(
                 q,
@@ -759,20 +773,21 @@ class LLaDABlock(nn.Module):
                 block_mask=block_mask
             )
         else:
-            att = self._scaled_dot_product_attention(
+            att, attn_weights = self._scaled_dot_product_attention(
                 q,
                 k,
                 v,
                 attn_mask=None,
                 dropout_p=0.0 if not self.training else self.config.attention_dropout,
                 is_causal=False,
+                output_attentions=output_attentions,
             )
 
         # Re-assemble all head outputs side-by-side.
         att = att.transpose(1, 2).contiguous().view(B, T, C)
 
         # Apply output projection.
-        return self.attn_out(att), present
+        return self.attn_out(att), present, attn_weights
 
     @abstractmethod
     def forward(
@@ -807,8 +822,19 @@ class LLaDASequentialBlock(LLaDABlock):
         self.ff_norm = LayerNorm.build(config)
         # Attention input projection. Projects x -> (q, k, v)
         head_dim = config.d_model // config.n_heads
+        self.head_dim = head_dim
+        
+        # Adjust fused_dims based on gating mode
+        q_dim = config.d_model
+        if config.headwise_attn_output_gate:
+            # Extra n_heads scalars for headwise gating
+            q_dim = config.d_model + config.n_heads
+        elif config.elementwise_attn_output_gate:
+            # Extra d_model elements for elementwise gating
+            q_dim = config.d_model * 2
+        
         self.fused_dims = (
-            config.d_model,
+            q_dim,
             config.effective_n_kv_heads * head_dim,
             config.effective_n_kv_heads * head_dim,
         )
@@ -839,7 +865,8 @@ class LLaDASequentialBlock(LLaDABlock):
         layer_past: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         use_cache: bool = False,
         block_mask=None,
-    ) -> Tuple[torch.Tensor, Optional[Tuple[torch.Tensor, torch.Tensor]]]:
+        output_attentions: bool = False,
+    ) -> Tuple[torch.Tensor, Optional[Tuple[torch.Tensor, torch.Tensor]], Optional[torch.Tensor]]:
         # Get query, key, value projections.
         # shape:
         #  - for regular attn q, k, v: (batch_size, seq_len, d_model)
@@ -848,19 +875,59 @@ class LLaDASequentialBlock(LLaDABlock):
         #  - for group query attn q: (batch_size, seq_len, d_model)
         #                      k, v: (batch_size, seq_len, d_model // n_kv_heads)
         if self._activation_checkpoint_fn is not None:
-            q, k, v = self.att_proj(self._activation_checkpoint_fn(self.attn_norm, x)).split(
+            q_out, k, v = self.att_proj(self._activation_checkpoint_fn(self.attn_norm, x)).split(
                 self.fused_dims, dim=-1
             )
         else:
-            q, k, v = self.att_proj(self.attn_norm(x)).split(self.fused_dims, dim=-1)
+            q_out, k, v = self.att_proj(self.attn_norm(x)).split(self.fused_dims, dim=-1)
+
+        # Extract gate scores if gating is enabled
+        gate_score = None
+        if self.config.headwise_attn_output_gate:
+            # Split q_out into query and gate_score
+            # q_out: (batch_size, seq_len, d_model + n_heads)
+            bsz, seq_len = q_out.shape[:2]
+            q_out_reshaped = q_out.view(bsz, seq_len, self.config.effective_n_kv_heads, -1)
+            q, gate_score = torch.split(
+                q_out_reshaped,
+                [self.head_dim * (self.config.n_heads // self.config.effective_n_kv_heads),
+                 self.config.n_heads // self.config.effective_n_kv_heads],
+                dim=-1
+            )
+            gate_score = gate_score.reshape(bsz, seq_len, -1, 1)  # (bsz, seq_len, n_heads, 1)
+            q = q.reshape(bsz, seq_len, -1)  # (bsz, seq_len, d_model)
+        elif self.config.elementwise_attn_output_gate:
+            # Split q_out into query and gate_score
+            # q_out: (batch_size, seq_len, d_model * 2)
+            bsz, seq_len = q_out.shape[:2]
+            q_out_reshaped = q_out.view(bsz, seq_len, self.config.effective_n_kv_heads, -1)
+            q, gate_score = torch.split(
+                q_out_reshaped,
+                [self.head_dim * (self.config.n_heads // self.config.effective_n_kv_heads),
+                 self.head_dim * (self.config.n_heads // self.config.effective_n_kv_heads)],
+                dim=-1
+            )
+            gate_score = gate_score.reshape(bsz, seq_len, -1, self.head_dim)  # (bsz, seq_len, n_heads, head_dim)
+            q = q.reshape(bsz, seq_len, -1)  # (bsz, seq_len, d_model)
+        else:
+            q = q_out
 
         # Get attention scores.
         if self._activation_checkpoint_fn is not None:
-            att, cache = self._activation_checkpoint_fn(  # type: ignore
-                self.attention, q, k, v, attention_bias, layer_past=layer_past, use_cache=use_cache,block_mask=block_mask
+            att, cache, attn_weights = self._activation_checkpoint_fn(  # type: ignore
+                self.attention, q, k, v, attention_bias, layer_past=layer_past, use_cache=use_cache,block_mask=block_mask, output_attentions=output_attentions
             )
         else:
-            att, cache = self.attention(q, k, v, attention_bias, layer_past=layer_past, use_cache=use_cache,block_mask=block_mask)
+            att, cache, attn_weights = self.attention(q, k, v, attention_bias, layer_past=layer_past, use_cache=use_cache,block_mask=block_mask, output_attentions=output_attentions)
+
+        # Apply gating if enabled
+        if gate_score is not None:
+            # att shape: (batch_size, seq_len, d_model)
+            # Reshape att to (batch_size, seq_len, n_heads, head_dim) for gating
+            bsz, seq_len, _ = att.shape
+            att = att.view(bsz, seq_len, self.config.n_heads, self.head_dim)
+            att = att * torch.sigmoid(gate_score)
+            att = att.reshape(bsz, seq_len, -1)  # Back to (batch_size, seq_len, d_model)
 
         # Add attention scores.
         # shape: (B, T, C)
@@ -882,7 +949,7 @@ class LLaDASequentialBlock(LLaDABlock):
         x = self.dropout(x)
         x = og_x + x
 
-        return x, cache
+        return x, cache, attn_weights
 
 
 class LLaDALlamaBlock(LLaDABlock):
@@ -902,7 +969,17 @@ class LLaDALlamaBlock(LLaDABlock):
 
         # Attention input projection. Projects x -> (q, k, v)
         head_dim = config.d_model // config.n_heads
+        self.head_dim = head_dim
+        
+        # Adjust q_proj output dimension based on gating mode
         q_proj_out_dim = config.d_model
+        if config.headwise_attn_output_gate:
+            # Extra n_heads scalars for headwise gating
+            q_proj_out_dim = config.d_model + config.n_heads
+        elif config.elementwise_attn_output_gate:
+            # Extra d_model elements for elementwise gating
+            q_proj_out_dim = config.d_model * 2
+        
         k_proj_out_dim = config.effective_n_kv_heads * head_dim
         v_proj_out_dim = config.effective_n_kv_heads * head_dim
         self.q_proj = nn.Linear(
@@ -923,17 +1000,48 @@ class LLaDALlamaBlock(LLaDABlock):
         self.up_proj = nn.Linear(
             config.d_model, self.hidden_size, bias=config.include_bias, device=config.init_device
         )
+        
+        # Override activation to use SiLU for Llama-style MLP
+        self.act = nn.SiLU()
+        
+        # Override ff_out because Llama-style uses full hidden_size (not affected by SwiGLU's output_multiplier)
+        self.ff_out = nn.Linear(
+            self.hidden_size,
+            config.d_model,
+            bias=config.include_bias,
+            device=config.init_device,
+        )
 
     def reset_parameters(self):
-        super().reset_parameters()
+        # Note: Don't call super().reset_parameters() to avoid resetting ff_out twice
+        # Initialize layer norms
         self.attn_norm.reset_parameters()
         self.ff_norm.reset_parameters()
-        # NOTE: the standard deviation for these weights does not depend on the layer.
+        if self.k_norm is not None:
+            self.k_norm.reset_parameters()
+        if self.q_norm is not None:
+            self.q_norm.reset_parameters()
+        
+        # Initialize QKV projections
         init_weights(self.config, self.q_proj, d=self.config.d_model, layer_id=None)
         init_weights(self.config, self.k_proj, d=self.config.d_model, layer_id=None)
         init_weights(self.config, self.v_proj, d=self.config.d_model, layer_id=None)
+        
+        # Initialize attention output projection
+        init_weights(
+            self.config,
+            self.attn_out,
+            d=self.config.d_model,
+            layer_id=self.layer_id,
+            type_of_module=ModuleType.out_module,
+        )
+        
+        # Initialize feed-forward projections
         init_weights(self.config, self.ff_proj, d=self.config.d_model, layer_id=None)
-        init_weights(self.config, self.up_proj, d=self.config.d_model, layer_id=None)  # new add
+        init_weights(self.config, self.up_proj, d=self.config.d_model, layer_id=None)
+        init_weights(
+            self.config, self.ff_out, d=self.hidden_size, layer_id=self.layer_id, type_of_module=ModuleType.out_module
+        )
 
     def forward(
         self,
@@ -942,7 +1050,8 @@ class LLaDALlamaBlock(LLaDABlock):
         layer_past: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         use_cache: bool = False,
         block_mask = None,
-    ) -> Tuple[torch.Tensor, Optional[Tuple[torch.Tensor, torch.Tensor]]]:
+        output_attentions: bool = False,
+    ) -> Tuple[torch.Tensor, Optional[Tuple[torch.Tensor, torch.Tensor]], Optional[torch.Tensor]]:
         # Get query, key, value projections.
         # shape:
         #  - for regular attn q, k, v: (batch_size, seq_len, d_model)
@@ -951,17 +1060,57 @@ class LLaDALlamaBlock(LLaDABlock):
         #  - for group query attn q: (batch_size, seq_len, d_model)
         #                      k, v: (batch_size, seq_len, d_model // n_kv_heads)
         x_normed = self.attn_norm(x)
-        q = self.q_proj(x_normed)
+        q_out = self.q_proj(x_normed)
         k = self.k_proj(x_normed)
         v = self.v_proj(x_normed)
 
+        # Extract gate scores if gating is enabled
+        gate_score = None
+        if self.config.headwise_attn_output_gate:
+            # Split q_out into query and gate_score
+            # q_out: (batch_size, seq_len, d_model + n_heads)
+            bsz, seq_len = x_normed.shape[:2]
+            q_out = q_out.view(bsz, seq_len, self.config.effective_n_kv_heads, -1)
+            q, gate_score = torch.split(
+                q_out, 
+                [self.head_dim * (self.config.n_heads // self.config.effective_n_kv_heads), 
+                 self.config.n_heads // self.config.effective_n_kv_heads], 
+                dim=-1
+            )
+            gate_score = gate_score.reshape(bsz, seq_len, -1, 1)  # (bsz, seq_len, n_heads, 1)
+            q = q.reshape(bsz, seq_len, -1)  # (bsz, seq_len, d_model)
+        elif self.config.elementwise_attn_output_gate:
+            # Split q_out into query and gate_score
+            # q_out: (batch_size, seq_len, d_model * 2)
+            bsz, seq_len = x_normed.shape[:2]
+            q_out = q_out.view(bsz, seq_len, self.config.effective_n_kv_heads, -1)
+            q, gate_score = torch.split(
+                q_out,
+                [self.head_dim * (self.config.n_heads // self.config.effective_n_kv_heads),
+                 self.head_dim * (self.config.n_heads // self.config.effective_n_kv_heads)],
+                dim=-1
+            )
+            gate_score = gate_score.reshape(bsz, seq_len, -1, self.head_dim)  # (bsz, seq_len, n_heads, head_dim)
+            q = q.reshape(bsz, seq_len, -1)  # (bsz, seq_len, d_model)
+        else:
+            q = q_out
+
         # Get attention scores.
         if self._activation_checkpoint_fn is not None:
-            att, cache = self._activation_checkpoint_fn(  # type: ignore
-                self.attention, q, k, v, attention_bias, layer_past=layer_past, use_cache=use_cache,block_mask=block_mask
+            att, cache, attn_weights = self._activation_checkpoint_fn(  # type: ignore
+                self.attention, q, k, v, attention_bias, layer_past=layer_past, use_cache=use_cache,block_mask=block_mask, output_attentions=output_attentions
             )
         else:
-            att, cache = self.attention(q, k, v, attention_bias, layer_past=layer_past, use_cache=use_cache,block_mask=block_mask)
+            att, cache, attn_weights = self.attention(q, k, v, attention_bias, layer_past=layer_past, use_cache=use_cache,block_mask=block_mask, output_attentions=output_attentions)
+
+        # Apply gating if enabled
+        if gate_score is not None:
+            # att shape: (batch_size, seq_len, d_model)
+            # Reshape att to (batch_size, seq_len, n_heads, head_dim) for gating
+            bsz, seq_len, _ = att.shape
+            att = att.view(bsz, seq_len, self.config.n_heads, self.head_dim)
+            att = att * torch.sigmoid(gate_score)
+            att = att.reshape(bsz, seq_len, -1)  # Back to (batch_size, seq_len, d_model)
 
         # Add attention scores.
         # shape: (B, T, C)
@@ -984,7 +1133,7 @@ class LLaDALlamaBlock(LLaDABlock):
         x = self.dropout(x)
         x = og_x + x
 
-        return x, cache
+        return x, cache, attn_weights
 
 
 class LLaDAOutput(NamedTuple):
@@ -1002,6 +1151,11 @@ class LLaDAOutput(NamedTuple):
     hidden_states: Optional[Tuple[torch.Tensor]]
     """
     Hidden states from each block.
+    """
+
+    attentions: Optional[List[torch.Tensor]]
+    """
+    Attention weights from each block.
     """
 
 
@@ -1033,8 +1187,10 @@ class LLaDABlockGroup(nn.ModuleList):
         layers_past: Optional[List[Tuple[torch.Tensor, torch.Tensor]]] = None,
         use_cache: bool = False,
         block_mask = None,
-    ) -> Tuple[torch.Tensor, Optional[List[Tuple[torch.Tensor, torch.Tensor]]]]:
+        output_attentions: bool = False,
+    ) -> Tuple[torch.Tensor, Optional[List[Tuple[torch.Tensor, torch.Tensor]]], Optional[List[torch.Tensor]]]:
         attn_key_values: Optional[List[Tuple[torch.Tensor, torch.Tensor]]] = [] if use_cache else None
+        all_attentions: Optional[List[torch.Tensor]] = [] if output_attentions else None
         for block_idx, block in enumerate(self):
             layer_past = None if layers_past is None else layers_past[block_idx]
             block_idx += self.layer_offset
@@ -1054,16 +1210,18 @@ class LLaDABlockGroup(nn.ModuleList):
                 )
             ):
                 # shape: (batch_size, seq_len, d_model)
-                x, cache = self._activation_checkpoint_fn(  # type: ignore
-                    block, x, attention_bias=attention_bias, layer_past=layer_past, use_cache=use_cache,block_mask=block_mask
+                x, cache, attn_weights = self._activation_checkpoint_fn(  # type: ignore
+                    block, x, attention_bias=attention_bias, layer_past=layer_past, use_cache=use_cache,block_mask=block_mask, output_attentions=output_attentions
                 )
             else:
                 # shape: (batch_size, seq_len, d_model)
-                x, cache = block(x, attention_bias=attention_bias, layer_past=layer_past, use_cache=use_cache,block_mask=block_mask)
+                x, cache, attn_weights = block(x, attention_bias=attention_bias, layer_past=layer_past, use_cache=use_cache,block_mask=block_mask, output_attentions=output_attentions)
             if attn_key_values is not None:
                 assert cache is not None
                 attn_key_values.append(cache)
-        return x, attn_key_values
+            if all_attentions is not None and attn_weights is not None:
+                all_attentions.append(attn_weights)
+        return x, attn_key_values, all_attentions
 
     def reset_parameters(self):
         for block in self:
@@ -1222,6 +1380,7 @@ class LLaDAModel(nn.Module):
         use_cache: bool = False,
         last_logits_only: bool = False,
         output_hidden_states: Optional[bool] = None,
+        output_attentions: Optional[bool] = None,
         prefix_length=None,
     ) -> LLaDAOutput:
         """
@@ -1256,6 +1415,7 @@ class LLaDAModel(nn.Module):
         # assert (past_key_values is None and not use_cache), "The kvcache is not suppotred for MDM."
 
         output_hidden_states = output_hidden_states if output_hidden_states is not None else False
+        output_attentions = output_attentions if output_attentions is not None else False
 
         if past_key_values:
             assert len(past_key_values) == self.config.n_layers
@@ -1330,6 +1490,7 @@ class LLaDAModel(nn.Module):
                 ensure_finite_(attention_bias, check_neg_inf=True, check_pos_inf=False)
 
         attn_key_values: Optional[List[Tuple[torch.Tensor, torch.Tensor]]] = [] if use_cache else None
+        all_attentions: Optional[List[torch.Tensor]] = [] if output_attentions else None
 
         # decoder layers
         all_hidden_states = []
@@ -1381,15 +1542,17 @@ class LLaDAModel(nn.Module):
                     # x, cache = self._activation_checkpoint_fn(
                     #     block, x, attention_bias=attention_bias, layer_past=layer_past, use_cache=use_cache
                     # )
-                    x, cache = self._activation_checkpoint_fn(
-                        block, x, attention_bias, layer_past, use_cache,block_mask
+                    x, cache, attn_weights = self._activation_checkpoint_fn(
+                        block, x, attention_bias, layer_past, use_cache,block_mask, output_attentions
                     )
                 else:
                     # shape: (batch_size, seq_len, d_model)
-                    x, cache = block(x, attention_bias=attention_bias, layer_past=layer_past, use_cache=use_cache,block_mask=block_mask)
+                    x, cache, attn_weights = block(x, attention_bias=attention_bias, layer_past=layer_past, use_cache=use_cache,block_mask=block_mask, output_attentions=output_attentions)
                 if attn_key_values is not None:
                     assert cache is not None
                     attn_key_values.append(cache)
+                if all_attentions is not None and attn_weights is not None:
+                    all_attentions.append(attn_weights)
         else:
             raise NotImplementedError("Block group size > 1 is not yet supported in LLaDA")
             for group_idx, block_group in enumerate(self.transformer.block_groups):
@@ -1431,7 +1594,7 @@ class LLaDAModel(nn.Module):
         if self.config.scale_logits:
             logits.mul_(1 / math.sqrt(self.config.d_model))
 
-        return LLaDAOutput(logits=logits, attn_key_values=attn_key_values, hidden_states=tuple(all_hidden_states) if output_hidden_states else None)  # type: ignore[arg-type]
+        return LLaDAOutput(logits=logits, attn_key_values=attn_key_values, hidden_states=tuple(all_hidden_states) if output_hidden_states else None, attentions=all_attentions)  # type: ignore[arg-type]
 
 
 def create_model_config_from_pretrained_config(config: LLaDAConfig):
@@ -1487,9 +1650,6 @@ class LLaDAModelLM(PreTrainedModel):
         if use_cache is None:
             use_cache = self.config.use_cache
 
-        if output_attentions:
-            raise ValueError("output_attentions is not yet supported in LLaDA")
-
         return_dict = return_dict if return_dict is not None else self.config.use_return_dict
 
         # decoder outputs consists of (dec_features, layer_state, dec_hidden, dec_attn)
@@ -1501,6 +1661,7 @@ class LLaDAModelLM(PreTrainedModel):
             past_key_values=past_key_values,
             use_cache=use_cache,
             output_hidden_states=output_hidden_states,
+            output_attentions=output_attentions,
             prefix_length=prompt_len,
         )
 

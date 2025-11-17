@@ -79,3 +79,5 @@ lavida-ckpts
 outputdir
 scripts/train/exps/local/
 data
+
+attentions*

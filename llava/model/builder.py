@@ -27,7 +27,9 @@ from llava.model.language_model.llava_dream import LlavaDreamForMaskedDiffusion
 
 
 def load_pretrained_model(model_path, model_base, model_name, load_8bit=False, load_4bit=False, device_map="auto", torch_dtype="float16",attn_implementation="sdpa", customized_config=None, overwrite_config=None,resize_embeddings=True, **kwargs):
-    kwargs["device_map"] = device_map
+    # 只有当 device_map 不为 None 时才添加到 kwargs
+    if device_map is not None:
+        kwargs["device_map"] = device_map
 
     if load_8bit:
         kwargs["load_in_8bit"] = True
@@ -181,7 +183,32 @@ def load_pretrained_model(model_path, model_base, model_name, load_8bit=False, l
                 model = LlavaMistralForCausalLM.from_pretrained(model_path, low_cpu_mem_usage=True, attn_implementation=attn_implementation, **kwargs)
             elif "llada" in model_name.lower():
                 tokenizer = AutoTokenizer.from_pretrained(model_path, use_fast=False)
-                model = LlavaLladaForMaskedDiffusion.from_pretrained(model_path, low_cpu_mem_usage=True, attn_implementation='eager', **kwargs)
+
+                # 加载配置并应用 overwrite_config
+                if customized_config is None:
+                    llava_cfg = LlavaLladaConfig.from_pretrained(model_path)
+                else:
+                    llava_cfg = customized_config
+
+                if overwrite_config is not None:
+                    rank0_print(f"Overwriting config with {overwrite_config}")
+                    for k, v in overwrite_config.items():
+                        setattr(llava_cfg, k, v)
+
+                # 允许从 kwargs 中覆盖 low_cpu_mem_usage（用于 gated attention 等情况）
+                low_cpu_mem_usage = kwargs.pop('low_cpu_mem_usage', True)
+                
+                model = LlavaLladaForMaskedDiffusion.from_pretrained(
+                    model_path, 
+                    low_cpu_mem_usage=low_cpu_mem_usage, 
+                    attn_implementation='eager', 
+                    config=llava_cfg,  # 传入修改后的配置
+                    ignore_mismatched_sizes=True,
+                    **kwargs
+                )
+            # elif "llada" in model_name.lower():
+            #     tokenizer = AutoTokenizer.from_pretrained(model_path, use_fast=False)
+            #     model = LlavaLladaForMaskedDiffusion.from_pretrained(model_path, low_cpu_mem_usage=True, attn_implementation='eager', **kwargs)
             elif "dream" in model_name.lower():
                 tokenizer = AutoTokenizer.from_pretrained(model_path,trust_remote_code=True)
                 model = LlavaDreamForMaskedDiffusion.from_pretrained(model_path, low_cpu_mem_usage=True, attn_implementation='eager', **kwargs)

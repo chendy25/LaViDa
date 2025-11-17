@@ -281,6 +281,18 @@ class ModelConfig():
     Whether or not to include bias parameters in qkv linear layers.
     """
 
+    headwise_attn_output_gate: bool = False
+    """
+    If ``True``, apply headwise gating to attention outputs. Each attention head 
+    has its own gate scalar that modulates the attention output.
+    """
+
+    elementwise_attn_output_gate: bool = False
+    """
+    If ``True``, apply elementwise gating to attention outputs. Each element of 
+    the attention output is modulated independently.
+    """
+
     include_bias: bool = False
     """
     Whether or not to include bias parameters in linear layers.
