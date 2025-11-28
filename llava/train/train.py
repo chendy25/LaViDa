@@ -110,6 +110,10 @@ class ModelArguments:
     use_pos_skipping: Optional[bool] = field(default=False)
     pos_skipping_range: Optional[int] = field(default=4096)
 
+    gating_mode: Optional[str] = field(
+        default=None,
+        metadata={"help": "Gated attention mode: 'headwise' or 'elementwise'"}
+    )
 
     mm_newline_position: Optional[str] = field(default="grid")
     delay_load: Optional[bool] = field(default=True)
@@ -1669,6 +1673,18 @@ def get_model(model_args, training_args, bnb_model_from_pretrained_args):
     if model_args.mm_spatial_pool_mode is not None:
         overwrite_config["mm_spatial_pool_mode"] = model_args.mm_spatial_pool_mode
 
+    # Gated Attention 配置
+    if hasattr(model_args, 'gating_mode') and model_args.gating_mode:
+        if cfg_pretrained is None:
+            cfg_pretrained = AutoConfig.from_pretrained(model_args.model_name_or_path, trust_remote_code=True)
+        if model_args.gating_mode == "headwise":
+            overwrite_config["headwise_attn_output_gate"] = True
+            overwrite_config["elementwise_attn_output_gate"] = False
+        elif model_args.gating_mode == "elementwise":
+            overwrite_config["headwise_attn_output_gate"] = False
+            overwrite_config["elementwise_attn_output_gate"] = True
+        rank0_print(f"启用 Gated Attention: {model_args.gating_mode}")
+
     if overwrite_config:
         assert cfg_pretrained is not None, "cfg_pretrained is None"
 
@@ -1802,9 +1818,111 @@ def get_model(model_args, training_args, bnb_model_from_pretrained_args):
                     low_cpu_mem_usage=False,
                     trust_remote_code=True,
                     prefix_lm=model_args.prefix_lm,
+                    # 新增
+                    ignore_mismatched_sizes=True, 
                     **customized_kwargs,
                     vision_kwargs=vision_kwargs,
                 )
+                
+                # 如果启用了 gated attention，需要部分加载权重
+                if hasattr(model_args, 'gating_mode') and model_args.gating_mode:
+                    rank0_print("=" * 80)
+                    rank0_print("开始部分加载 Gated Attention 权重...")
+                    rank0_print("=" * 80)
+                    
+                    # 加载原始模型权重
+                    from llava.model.builder import load_pretrained_model
+                    _, original_model, _, _ = load_pretrained_model(
+                        model_args.model_name_or_path, None, "llava_llada",
+                        device_map=None,
+                        vision_kwargs=vision_kwargs,
+                        torch_dtype=torch.bfloat16 if training_args.bf16 else torch.float16,
+                        overwrite_config=None,
+                        low_cpu_mem_usage=False
+                    )
+                    
+                    pretrained_state_dict = original_model.state_dict()
+                    del original_model
+                    torch.cuda.empty_cache()
+                    
+                    # 部分加载权重（类似 predict_with_gated_attention.py 的逻辑）
+                    import math
+                    import torch.nn as nn
+                    current_state_dict = model.state_dict()
+                    new_state_dict = {}
+                    
+                    stats = {
+                        'fully_loaded': [],
+                        'partially_loaded': [],
+                        'initialized': [],
+                        'skipped': []
+                    }
+                    
+                    for name in current_state_dict.keys():
+                        param = current_state_dict[name].clone()
+                        
+                        if name in pretrained_state_dict:
+                            pretrained_param = pretrained_state_dict[name]
+                            
+                            if param.shape == pretrained_param.shape:
+                                param = pretrained_param.clone()
+                                new_state_dict[name] = param
+                                stats['fully_loaded'].append(name)
+                            elif ('att_proj' in name or 'q_proj' in name) and 'weight' in name:
+                                new_out, new_in = param.shape
+                                old_out, old_in = pretrained_param.shape
+                                
+                                if new_in == old_in and new_out > old_out:
+                                    # 复制原始部分
+                                    param[:old_out, :] = pretrained_param.data
+                                    # 初始化新增部分（门控参数）
+                                    gate_dim = new_out - old_out
+                                    scale = 10.0 / math.sqrt(new_in)
+                                    nn.init.constant_(param[old_out:, :], scale)
+                                    new_state_dict[name] = param
+                                    stats['partially_loaded'].append({
+                                        'name': name,
+                                        'gate_dim': gate_dim
+                                    })
+                                    rank0_print(f"部分加载: {name} (门控维度: {gate_dim})")
+                                else:
+                                    new_state_dict[name] = param
+                                    stats['skipped'].append((name, param.shape, pretrained_param.shape))
+                            elif ('att_proj' in name or 'q_proj' in name) and 'bias' in name:
+                                new_out = param.shape[0]
+                                old_out = pretrained_param.shape[0]
+                                
+                                if new_out > old_out:
+                                    param[:old_out] = pretrained_param.data
+                                    gate_dim = new_out - old_out
+                                    nn.init.constant_(param[old_out:], 5.0)
+                                    new_state_dict[name] = param
+                                    stats['partially_loaded'].append({
+                                        'name': name,
+                                        'gate_dim': gate_dim
+                                    })
+                                    rank0_print(f"部分加载: {name} (门控维度: {gate_dim})")
+                                else:
+                                    new_state_dict[name] = param
+                                    stats['skipped'].append((name, param.shape, pretrained_param.shape))
+                            else:
+                                new_state_dict[name] = param
+                                stats['skipped'].append((name, param.shape, pretrained_param.shape))
+                        else:
+                            new_state_dict[name] = param
+                            stats['initialized'].append(name)
+                    
+                    model.load_state_dict(new_state_dict, strict=False)
+                    del pretrained_state_dict
+                    torch.cuda.empty_cache()
+                    
+                    rank0_print("=" * 80)
+                    rank0_print(f"权重加载摘要: 完全加载={len(stats['fully_loaded'])}, "
+                              f"部分加载={len(stats['partially_loaded'])}, "
+                              f"新初始化={len(stats['initialized'])}, "
+                              f"跳过={len(stats['skipped'])}")
+                    rank0_print("Gated Attention 权重加载完成")
+                    rank0_print("=" * 80)
         elif "dream" in model_args.model_name_or_path.lower():
             vision_kwargs = None
             if training_args.load_vlm:
