@@ -41,7 +41,8 @@ def load_pretrained_model(model_path, model_base, model_name, load_8bit=False, l
     elif torch_dtype == "bfloat16":
         kwargs["torch_dtype"] = torch.bfloat16
     else:
-        import pdb;pdb.set_trace()
+        #import pdb;pdb.set_trace()
+        pass
 
     if customized_config is not None:
         kwargs["config"] = customized_config
@@ -197,6 +198,18 @@ def load_pretrained_model(model_path, model_base, model_name, load_8bit=False, l
 
                 # 允许从 kwargs 中覆盖 low_cpu_mem_usage（用于 gated attention 等情况）
                 low_cpu_mem_usage = kwargs.pop('low_cpu_mem_usage', True)
+                
+                
+                # 如果 device_map 为 None 且处于 DeepSpeed 环境，强制 low_cpu_mem_usage=False
+                if 'device_map' in kwargs and kwargs['device_map'] is None:
+                    # 检查是否在 DeepSpeed 环境中
+                    try:
+                        import deepspeed
+                        if deepspeed.comm.is_initialized():
+                            low_cpu_mem_usage = False
+                    except:
+                        pass
+                
                 
                 model = LlavaLladaForMaskedDiffusion.from_pretrained(
                     model_path, 

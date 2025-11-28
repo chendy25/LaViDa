@@ -1,8 +1,4 @@
 datasets:
-  - name: mix1M
-    json_path: data/Open-LLaVA-NeXT/open-llava-next/1m-filtered.json 
-    image_root: data/Open-LLaVA-NeXT
-    sampling_strategy: all
   - name: vqav2
     # 443757
     json_path: data/VQAv2_train/vqav2.json
